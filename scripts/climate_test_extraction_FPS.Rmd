@@ -1,0 +1,308 @@
+---
+title: "Climate Test Parameter Extraction — FPS"
+author: "Kelly Ortega-Cisneros"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+rm(list=ls())
+knitr::opts_chunk$set(echo=TRUE, message=TRUE, warning=FALSE)
+
+library(tidyverse)
+library(ncdf4)
+```
+
+# Configuration
+
+```{r config}
+# phiCorr 400 anchovy runs (other groups at 100). 
+run_dirs <- c(
+  "runs/outputFssp126_gfdl_400_phi",
+  "runs/outputFssp126_ipsl_400_phi",
+  "runs/outputFssp585_gfdl_400_phi",
+  "runs/outputFssp585_ipsl_400_phi"
+)
+
+climate_labels <- c("SSP126_GFDL_phi", "SSP126_IPSL_phi","SSP585_GFDL_phi", "SSP585_IPSL_phi")
+
+#Setting number of runs
+n_runs <- length(run_dirs)
+stopifnot(length(climate_labels) == n_runs)
+
+sim_start    <- 0   # calendar year corresponding to t=0 in Atlantis output
+array_years  <- 0:129
+
+# FPS (anchovy) group details
+fps_long_name <- "Planktiv_S_Fish"   # long name used in NC variable names
+fps_n_cohorts <- 6                    # number of age classes (cohorts 1-6)
+
+# Weight conversion constants:
+# Weight (g) = (SN + RN) * x_cn * ww_factor / 1000
+# x_cn   = 5.7  (C:N Redfield ratio, same as in ReactiveAtlantis)
+# 20     = wet weight to carbon ratio
+# /1000  = mg to g
+x_cn      <- 5.7
+ww_factor <- 20     # mg C to mg wet weight
+mg_to_g   <- 1/1000
+
+# Month to snapshot each year (1 = Jan, 7 = Jul, etc.)
+# Beth advised "choose similar time of year in each calendar year"
+snapshot_month <- 1
+
+# Run used for the single-run diagnostic plots (weight-at-age, SN vs RN, growth).
+# Number = position in run_dirs (1 = first run). Does not affect the extraction.
+diag_run <- 4
+
+# Reference sim year for % change (sim year 22 = 1990)
+yr_1990 <- 22
+
+# Output parameters, in plotting order
+params <- c("SN", "RN", "SNRN", "M", "M1", "M2", "R")
+
+# Scenario colours (Okabe-Ito, colour-blind checked): SSP126 blues, SSP585 oranges; IPSL dashed
+scen_cols <- c("#0072B2", "#56B4E9", "#D55E00", "#E69F00")
+scen_lty  <- c("solid", "dashed", "solid", "dashed")
+names(scen_cols) <- names(scen_lty) <- climate_labels
+```
+
+# Functions
+
+```{r functions}
+# M1 (other natural) and M2 (predation): mean across age classes per time step, from SpecificMort.txt
+get_M <- function(f) {
+  d <- read.csv(f, sep = " ")
+  m1 <- d[, grep("^FPS\\.[0-9]+\\.S0\\.M1$", names(d))]
+  m2 <- d[, grep("^FPS\\.[0-9]+\\.S0\\.M2$", names(d))]
+  data.frame(Year = sim_start + floor(d$Time / 365),
+             M1 = rowMeans(m1, na.rm = TRUE),
+             M2 = rowMeans(m2, na.rm = TRUE), M  = rowMeans(m1 + m2, na.rm = TRUE))
+}
+
+# Extract SN and RN from main output.nc following ReactiveAtlantis nitro.weight() approach.
+# Returns a data.frame with columns: Year, Cohort, SN, RN, Weight_g
+# Uses annual snapshot at a fixed month rather than annual mean (per Beth's advice).
+get_weight_at_age <- function(nc_file, group_name = fps_long_name,
+                               n_cohorts = fps_n_cohorts,
+                               snap_month = snapshot_month) {
+  nc <- nc_open(nc_file); on.exit(nc_close(nc))
+
+  # Time vector: days since start -> fractional years
+  t_days <- ncvar_get(nc, "t") / 86400
+  t_yr   <- sim_start + t_days / 365
+  yr     <- floor(t_yr)
+  # Month of year (approximate from fractional year)
+  mo     <- floor((t_yr - yr) * 12) + 1
+
+  # Identify one time index per calendar year at the chosen month
+  snap_idx <- data.frame(idx = seq_along(t_yr), yr = yr, mo = mo) |>
+    #filter(mo == snap_month) |>
+    group_by(yr) |>
+    slice(1) |>       # first output in that month
+    ungroup()
+
+  result <- data.frame()
+
+  for (coh in 1:n_cohorts) {
+    sn_var <- paste0(group_name, coh, "_StructN")
+    rn_var <- paste0(group_name, coh, "_ResN")
+    nm_var <- paste0(group_name, coh, "_Nums")
+
+    sn_all <- tryCatch(ncvar_get(nc, sn_var), error = function(e) NULL)
+    rn_all <- tryCatch(ncvar_get(nc, rn_var), error = function(e) NULL)
+    nm_all <- tryCatch(ncvar_get(nc, nm_var), error = function(e) NULL)
+    if (is.null(sn_all) || is.null(rn_all) || is.null(nm_all)) {
+      message("  Could not read variables for cohort ", coh, " -- skipping")
+      next
+    }
+
+    for (i in seq_len(nrow(snap_idx))) {
+    ti  <- snap_idx$idx[i]   # position in the NC time dimension for this snapshot
+    this_yr <- snap_idx$yr[i]    # calendar year corresponding to this snapshot
+
+      # Extract [box, layer] slice at this time step
+      # Following nitro.weight(): dims are [layer, box, time] based on ncdump (t, b, z)
+      # ncvar_get returns [z, b, t], so slice on dim 3
+      if (length(dim(sn_all)) == 3) {
+        sn_slice <- sn_all[, , ti]
+        rn_slice <- rn_all[, , ti]
+        nm_slice <- nm_all[, , ti]
+      } else {
+        sn_slice <- sn_all[, ti]
+        rn_slice <- rn_all[, ti]
+        nm_slice <- nm_all[, ti]
+      }
+
+      # Mask following ReactiveAtlantis nitro.weight():
+      # Set to NA where value <= 1e-08 or where Nums <= 1e-08
+      sn_slice[sn_slice <= 1e-08] <- NA
+      sn_slice[nm_slice <= 1e-08] <- NA
+      rn_slice[rn_slice <= 1e-08] <- NA
+      rn_slice[nm_slice <= 1e-08] <- NA
+
+      # Mean across boxes and layers (excluding NAs from masking)
+      sn_mean <- mean(sn_slice, na.rm = TRUE)
+      rn_mean <- mean(rn_slice, na.rm = TRUE)
+
+      # Convert to grams wet weight (Beth's formula)
+      wt_g <- (sn_mean + rn_mean) * x_cn * ww_factor * mg_to_g
+
+      result <- rbind(result, data.frame(
+        Year   = this_yr,
+        Cohort = paste0("Age", coh),
+        SN     = sn_mean,
+        RN     = rn_mean,
+        Weight_g = wt_g
+      ))
+    }
+  }
+
+  result
+}
+
+# Growth: SN, RN and SN+RN per individual (mg N), unweighted mean across age classes per year
+get_growth <- function(nc_file, ...) {
+  wt <- get_weight_at_age(nc_file, ...)
+  if (is.null(wt) || nrow(wt) == 0) return(NULL)
+  wt |>
+    group_by(Year) |>
+    summarise(SN = mean(SN, na.rm = TRUE), RN = mean(RN, na.rm = TRUE), .groups = "drop") |>
+    mutate(SNRN = SN + RN)
+}
+
+# R from YOY.txt
+get_R <- function(f) {
+  d <- read.table(f, header=TRUE, check.names=FALSE)
+  d$Year <- sim_start + floor(d$Time / 365)
+  d %>% group_by(Year) %>% summarise(R=max(`FPS-0`, na.rm=TRUE), .groups="drop")
+}
+```
+
+# Weight-at-age and Growth Diagnostics (single run)
+
+Inspect SN + RN dynamics for one run before extracting across all scenarios.
+
+```{r weight-at-age-diagnostic, fig.width=10, fig.height=8}
+wt_diag <- get_weight_at_age(file.path(run_dirs[diag_run], "output.nc"))
+
+ggplot(wt_diag, aes(Year, Weight_g, colour = Cohort)) +
+  geom_line() +
+  facet_wrap(~Cohort, scales = "free_y") +
+  theme_bw() + theme(legend.position = "none") +
+  labs(title = paste("FPS Weight-at-age (g wet weight) ", climate_labels[diag_run]),
+       y = "Weight (g)", x = "Year")
+```
+
+```{r sn-rn-breakdown, fig.width=10, fig.height=8}
+wt_diag |>
+  pivot_longer(cols = c(SN, RN), names_to = "Component", values_to = "Value") |>
+  ggplot(aes(Year, Value, colour = Component)) +
+  geom_line() +
+  facet_wrap(~Cohort, scales = "free_y") +
+  theme_bw() +
+  labs(title = paste("FPS SN vs RN by age class ", climate_labels[diag_run]),
+       y = "mg N per individual", x = "Year", colour = NULL)
+```
+
+# Extract
+
+```{r extract}
+raw <- list()
+for (ll in seq_len(n_runs)) {
+  d <- run_dirs[ll]
+  cat("\n---", climate_labels[ll], "---\n")
+  raw[[ll]] <- list(
+    M = tryCatch(get_M(file.path(d,"outputSpecificMort.txt")), error=function(e){message("M: ",e$message); NULL}),
+    G = tryCatch(get_growth(file.path(d,"output.nc")), error=function(e){message("Growth: ",e$message); NULL}),
+    R = tryCatch(get_R(file.path(d,"outputYOY.txt")), error=function(e){message("R: ",e$message); NULL})
+  )
+}
+sapply(raw, function(r) sapply(r, nrow))
+
+# Long format: one row per scenario, parameter and year (raw values)
+df_long <- NULL
+for (ll in seq_len(n_runs)) {
+  for (p in names(raw[[ll]])) {
+    df <- raw[[ll]][[p]]
+    if (is.null(df)) next
+    df_long <- bind_rows(df_long, df |>
+      pivot_longer(-Year, names_to = "Param", values_to = "raw") |>
+      mutate(Climate = climate_labels[ll]))
+  }
+}
+
+# % change vs 1990 (sim year 22) and vs initial value (first non-zero value; its year kept in init_yr)
+df_rel <- df_long |>
+  arrange(Climate, Param, Year) |>
+  group_by(Climate, Param) |>
+  mutate(ref_1990 = first(raw[Year == yr_1990]),
+         ref_init = first(raw[!is.na(raw) & raw != 0]),
+         init_yr  = first(Year[!is.na(raw) & raw != 0]),
+         rel1990  = 100 * (raw - ref_1990) / ref_1990,
+         relinit  = 100 * (raw - ref_init) / ref_init) |>
+  ungroup()
+
+# Check reference values (0 or NA here gives Inf/NA % change)
+df_rel |> distinct(Climate, Param, ref_1990, init_yr, ref_init) |> print(n = Inf)
+
+df_plot <- df_rel |>
+  pivot_longer(c(raw, rel1990, relinit), names_to = "Version", values_to = "Value")
+
+# One 6D array per version
+ATL_output <- list()
+for (v in c("raw", "rel1990", "relinit")) {
+  arr <- array(NA_real_,
+    dim      = c(1, 1, n_runs, 1, length(params), length(array_years)),
+    dimnames = list("ABACuS", "FPS", climate_labels, "Sim_1",
+                    params, as.character(array_years)))
+  for (ll in seq_len(n_runs)) {
+    for (p in params) {
+      df <- df_plot |> filter(Version == v, Climate == climate_labels[ll], Param == p, Year %in% array_years)
+      # Fill by matching Year, not by position
+      arr[1, 1, ll, 1, p, as.character(df$Year)] <- df$Value
+    }
+  }
+  ATL_output[[v]] <- arr
+}
+```
+
+# Plot
+
+Raw first, then % change vs 1990 and vs initial value
+
+```{r plot, fig.width=10, fig.height=6}
+
+for (v in c("raw", "rel1990", "relinit")) {
+  p <- df_plot |>
+    filter(Version == v) |>
+    filter(Year >57 & Year < 108) |>
+    mutate(act_Year = Year - 22 + 1990, Param = factor(Param, levels = params)) |>
+    filter(act_Year >= 2026 & act_Year <= 2076) |>
+    ggplot(aes(act_Year, Value, colour = Climate, linetype = Climate)) +
+    geom_line(linewidth = 0.7, na.rm = TRUE) +
+    facet_wrap(~Param, scales = "free_y", nrow = 2) +
+    scale_colour_manual(values = scen_cols) +
+    scale_linetype_manual(values = scen_lty) +
+    theme_bw() + theme(legend.position = "bottom") +
+    labs(title = paste("FPS", v, "2026-2075"), x = NULL, y = NULL, colour = NULL, linetype = NULL)
+  print(p)
+}
+```
+
+# Save
+
+```{r save}
+# Raw and % change vs initial value 
+
+for (v in names(ATL_output)) {
+  # Full array (all 130 simulation years)
+  saveRDS(ATL_output[[v]], paste0("outputs/rds/ATL_output_FPS_", v, ".rds"))
+  # Subset for Tom (sim years 58-107 = 2026-2075, selected by param name)
+  ATL_final <- ATL_output[[v]][, , , , c("M", "SNRN", "R"), as.character(58:107), drop = FALSE]
+  dimnames(ATL_final)[[5]] <- c("M", "K", "R")
+  dimnames(ATL_final)[[6]] <- as.character(2026:2075)
+  saveRDS(ATL_final, paste0("outputs/rds/ATL_final_FPS_", v, ".rds"))
+  cat("Saved:", v, "\n")
+}
+```
+
