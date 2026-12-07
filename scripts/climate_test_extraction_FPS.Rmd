@@ -16,7 +16,7 @@ library(ncdf4)
 # Configuration
 
 ```{r config}
-# phiCorr 400 anchovy runs (other groups at 100). 
+# phiCorr 400 anchovy runs 
 run_dirs <- c(
   "runs/outputFssp126_gfdl_400_phi",
   "runs/outputFssp126_ipsl_400_phi",
@@ -35,7 +35,7 @@ array_years  <- 0:129
 
 # FPS (anchovy) group details
 fps_long_name <- "Planktiv_S_Fish"   # long name used in NC variable names
-fps_n_cohorts <- 6                    # number of age classes (cohorts 1-6)
+fps_n_cohorts <- 6                    # number of age classes
 
 # Weight conversion constants:
 # Weight (g) = (SN + RN) * x_cn * ww_factor / 1000

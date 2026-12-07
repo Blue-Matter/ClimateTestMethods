@@ -34,7 +34,7 @@ array_years  <- 0:129
 
 # FPL (sardine) group details
 fpl_long_name <- "Planktiv_L_Fish"   # long name used in NC variable names
-fpl_n_cohorts <- 8                    # number of age classes (cohorts 1-8)
+fpl_n_cohorts <- 8                    # number of age classes
 
 # Weight conversion constants:
 # Weight (g) = (SN + RN) * x_cn * ww_factor / 1000
