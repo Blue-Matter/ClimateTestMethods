@@ -34,8 +34,7 @@ array_years  <- 0:129
 
 # FVT (shallow-water hake) group details
 fvt_long_name <- "Pisciv_T_Fish"   # long name used in NC variable names
-fvt_n_cohorts <- 8                    # number of age classes (cohorts 1-8)
-
+fvt_n_cohorts <- 10                    # number of age classes 
 # Weight conversion constants:
 # Weight (g) = (SN + RN) * x_cn * ww_factor / 1000
 # x_cn   = 5.7  (C:N Redfield ratio, same as in ReactiveAtlantis)
